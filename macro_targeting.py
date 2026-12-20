@@ -13,6 +13,7 @@ Sorties générées dans ./outputs/ :
 """
 
 from pathlib import Path
+from dataclasses import dataclass
 
 # Dossiers de travail créés automatiquement
 CACHE_DIR = Path("cache")
@@ -23,12 +24,32 @@ OUTPUT_DIR.mkdir(exist_ok=True)
 
 # Pondérations du score composite (doivent sommer à 1.0 ; ajustées auto si le réseau est absent)
 weights = {
-    "activite": 0.45, # Priorité n°1 : sans grandes toitures/parkings, pas de prospects
-    "solaire": 0.35,  # Rentabilité intrinsèque du kWc installé
-    "reseau": 0.20    # Facilité et coût du raccordement au poste source
+	"activite": 0.45, # Priorité n°1 : sans grandes toitures/parkings, pas de prospects
+	"solaire": 0.35,  # Rentabilité intrinsèque du kWc installé
+	"reseau": 0.20    # Facilité et coût du raccordement au poste source
 }
 
 
 # =============================================================================
 # 0. CONFIGURATION DU TERRITOIRE (point d'extension multi-territoires)
 # =============================================================================
+@dataclass
+class TerritoryConfig:
+	"""
+	Décrit la zone à analyser. Pour élargir à un autre territoire plus tard,
+	il suffit de créer une nouvelle instance avec un autre département,
+	une bounding box, ou un fichier GeoJSON (France ou étranger).
+	"""
+	name: str                    # Nom court utilisé pour cache et exports
+	grid_file: str | None=None   # Export Caparéseau (CSV/JSON)
+	# Traçage de la frontière de la région à analyser
+	geojson_path: str | None=None                        # Priorité 1
+	bbox: tuple[float, float, float, float] | None=None  # Priorité 2
+	fr_department: str | None=None                       # Priorité 3     
+	# Découpage de la région en mailles
+	mode: str="h3"          # "h3" (hexagones réguliers) ou "commune" (France)
+	h3_resolution: int=7    # Résolution 7 ≈ 5,16 km² par hexagone (8 ≈ 0,74 km²)
+	
+	
+
+
