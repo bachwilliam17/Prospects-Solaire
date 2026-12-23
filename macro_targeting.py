@@ -49,7 +49,16 @@ class TerritoryConfig:
 	# Découpage de la région en mailles
 	mode: str="h3"          # "h3" (hexagones réguliers) ou "commune" (France)
 	h3_resolution: int=7    # Résolution 7 ≈ 5,16 km² par hexagone (8 ≈ 0,74 km²)
-	
+
+
+# =============================================================================
+# 1. DÉCOUPAGE DU TERRITOIRE EN MAILLES
+# =============================================================================
+def load_territory_geometry(cfg: TerritoryConfig):
+	"""
+	Retourne le polygone du territoire en WGS84 (EPSG:4326, degrés lon/lat).
+	Tout le reste du pipeline travaille à partir de cette géométrie standard.
+	"""
 	
 
 
