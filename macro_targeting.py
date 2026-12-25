@@ -14,6 +14,9 @@ Sorties générées dans ./outputs/ :
 
 from pathlib import Path
 from dataclasses import dataclass
+from shapely.geometry import Polygon, box, shape
+import geopandas as gpd
+import requests
 
 # Dossiers de travail créés automatiquement
 CACHE_DIR = Path("cache")
@@ -59,6 +62,26 @@ def load_territory_geometry(cfg: TerritoryConfig):
 	Retourne le polygone du territoire en WGS84 (EPSG:4326, degrés lon/lat).
 	Tout le reste du pipeline travaille à partir de cette géométrie standard.
 	"""
+	if cfg.geojson_path:
+		gdf = gpd.read_file(cfg.geojson_path).to_crs(epsg=4326)
+		return gdf.union_all()
+
+	if cfg.bbox:
+		min_lon, min_lat, max_lon, max_lat = cfg.bbox
+		return box(min_lon, min_lat, max_lon, max_lat)
+
+	if cfg.fr_department:
+		# API officielle et gratuite de l'État français (contours administratifs)
+		url = (
+			f"https://geo.api.gouv.fr/departements/{cfg.fr_department}"
+			"?fields=nom,code,contour&format=geojson"
+		)
+		r = requests.get(url, timeout=30)
+		r.raise_for_status()
+		return shape(r.json()["geometry"])
+
+	raise ValueError("Spécifie fr_department, bbox ou geojson_path dans TerritoryConfig.")
+	
 	
 
 
