@@ -81,6 +81,30 @@ def load_territory_geometry(cfg: TerritoryConfig):
 		return shape(r.json()["geometry"])
 
 	raise ValueError("Spécifie fr_department, bbox ou geojson_path dans TerritoryConfig.")
+
+
+def build_grid(cfg: TerritoryConfig) -> gpd.GeoDataFrame:
+	"""
+    Découpe le territoire en mailles :
+      - mode="h3"      : hexagones réguliers (universel, fonctionne dans le monde entier)
+      - mode="commune" : découpage par commune française (pratique pour cibler les mairies/PLU)
+    Retourne un GeoDataFrame en EPSG:4326 avec colonnes : cell_id, lat, lon, geometry.
+    """
+	if cfg.mode == "commune":
+		if not cfg.fr_department:
+			raise ValueError("Le mode commune nécessite une valeur pour fr_department.")
+		url = (
+			f"https://geo.api.gouv.fr/departements/{cfg.fr_department}/communes"
+			"?fields=nom,code,contour&format=geojson"
+		)
+		# Récupérer toutes les communes du département
+		gdf = gpd.read_file(url).to_crs(epsg=4326)
+		# Coordonnées de chaque commune (lat + lon)
+		centroids = gdf.geometry.representative_point()
+		gdf["cell_id"] = gdf["code"] + "-" + gdf["nom"]
+		gdf["lat"] = centroids.y
+		gdf["lon"] = centroids.x
+		return gdf[["cell_id", "lat", "lon", "geometry"]]
 	
 	
 
