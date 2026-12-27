@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from shapely.geometry import Polygon, box, shape
 import geopandas as gpd
 import requests
+import h3
 
 # Dossiers de travail créés automatiquement
 CACHE_DIR = Path("cache")
@@ -105,6 +106,11 @@ def build_grid(cfg: TerritoryConfig) -> gpd.GeoDataFrame:
 		gdf["lat"] = centroids.y
 		gdf["lon"] = centroids.x
 		return gdf[["cell_id", "lat", "lon", "geometry"]]
+
+	# Mode H3 : h3.geo_to_cells attend un objet __geo_interface__ en lon/lat
+	territory_geom = load_territory_geometry(cfg)
+	cells = sorted(h3.geo_to_cells(territory_geom, cfg.h3_resolution))
+	
 	
 	
 

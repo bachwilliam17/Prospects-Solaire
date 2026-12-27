@@ -1,0 +1,421 @@
+"""
+Étape 1 — Ciblage géographique macro (prospection solaire B2B)
+==============================================================
+Découpe un territoire en mailles (hexagones H3 ou communes), puis classe chaque
+maille selon 3 critères :
+  1. Ensoleillement annuel (PVGIS — Europe/Monde)
+  2. Densité de zones d'activité (OpenStreetMap — Monde)
+  3. Capacité d'accueil du réseau électrique (Caparéseau en France, ou tout CSV/JSON ailleurs)
+
+Sorties générées dans ./outputs/ :
+  - <zone>_mailles.csv     : tableau trié par score décroissant
+  - <zone>_mailles.geojson : géométries réutilisables à l'étape 2 (ou dans QGIS)
+  - <zone>_carte.html      : carte de chaleur interactive ouvrable dans un navigateur
+"""
+
+from __future__ import annotations
+
+import json
+import time
+from dataclasses import dataclass
+from pathlib import Path
+
+import folium
+import geopandas as gpd
+import h3
+import pandas as pd
+import requests
+from shapely.geometry import Polygon, box, shape
+
+# Dossiers de travail créés automatiquement
+CACHE_DIR = Path("cache")
+OUTPUT_DIR = Path("outputs")
+CACHE_DIR.mkdir(exist_ok=True)
+OUTPUT_DIR.mkdir(exist_ok=True)
+
+# Pondérations du score composite (doivent sommer à 1.0 ; ajustées auto si le réseau est absent)
+WEIGHTS = {
+    "activite": 0.45,  # Priorité n°1 : sans grandes toitures/parkings, pas de prospects
+    "solaire": 0.35,   # Rentabilité intrinsèque du kWc installé
+    "reseau": 0.20,    # Facilité et coût du raccordement au poste source
+}
+
+
+# =============================================================================
+# 0. CONFIGURATION DU TERRITOIRE (point d'extension multi-territoires)
+# =============================================================================
+@dataclass
+class TerritoryConfig:
+    """
+    Décrit la zone à analyser. Pour élargir à un autre territoire plus tard,
+    il suffit de créer une nouvelle instance avec un autre département,
+    une bounding box, ou un fichier GeoJSON (France ou étranger).
+    """
+    name: str                                    # Nom court utilisé pour le cache et les exports
+    mode: str = "h3"                             # "h3" (hexagones réguliers) ou "commune" (France)
+    h3_resolution: int = 7                       # Résolution 7 ≈ 5,16 km² par hexagone (8 ≈ 0,74 km²)
+    fr_department: str | None = None             # Ex: "57" (Moselle), "54", "67"
+    bbox: tuple[float, float, float, float] | None = None  # (min_lon, min_lat, max_lon, max_lat)
+    geojson_path: str | None = None              # N'importe quel polygone (région, pays, rayon...)
+    grid_file: str | None = None                 # Export Caparéseau (CSV/JSON) ou fichier réseau local
+
+
+# =============================================================================
+# 1. DÉCOUPAGE DU TERRITOIRE EN MAILLES
+# =============================================================================
+def load_territory_geometry(cfg: TerritoryConfig):
+    """
+    Retourne le polygone du territoire en WGS84 (EPSG:4326, degrés lon/lat).
+    Tout le reste du pipeline travaille à partir de cette géométrie standard.
+    """
+    if cfg.geojson_path:
+        gdf = gpd.read_file(cfg.geojson_path).to_crs(epsg=4326)
+        return gdf.union_all()
+
+    if cfg.bbox:
+        min_lon, min_lat, max_lon, max_lat = cfg.bbox
+        return box(min_lon, min_lat, max_lon, max_lat)
+
+    if cfg.fr_department:
+        # API officielle et gratuite de l'État français (contours administratifs)
+        url = (
+            f"https://geo.api.gouv.fr/departements/{cfg.fr_department}"
+            "?fields=nom,code,contour&format=geojson"
+        )
+        r = requests.get(url, timeout=30)
+        r.raise_for_status()
+        return shape(r.json()["geometry"])
+
+    raise ValueError("Spécifie fr_department, bbox ou geojson_path dans TerritoryConfig.")
+
+
+def build_grid(cfg: TerritoryConfig) -> gpd.GeoDataFrame:
+    """
+    Découpe le territoire en mailles :
+      - mode="h3"      : hexagones réguliers (universel, fonctionne dans le monde entier)
+      - mode="commune" : découpage par commune française (pratique pour cibler les mairies/PLU)
+    Retourne un GeoDataFrame en EPSG:4326 avec colonnes : cell_id, lat, lon, geometry.
+    """
+    if cfg.mode == "commune":
+        if not cfg.fr_department:
+            raise ValueError("Le mode 'commune' nécessite un code fr_department.")
+        url = (
+            f"https://geo.api.gouv.fr/departements/{cfg.fr_department}/communes"
+            "?fields=nom,code,contour&format=geojson"
+        )
+        gdf = gpd.read_file(url).to_crs(epsg=4326)
+        centroids = gdf.geometry.representative_point()
+        gdf["cell_id"] = gdf["code"] + " - " + gdf["nom"]
+        gdf["lat"] = centroids.y
+        gdf["lon"] = centroids.x
+        return gdf[["cell_id", "lat", "lon", "geometry"]]
+
+    # Mode H3 : h3.geo_to_cells attend un objet __geo_interface__ en lon/lat (EPSG:4326)
+    territory_geom = load_territory_geometry(cfg)
+    cells = sorted(h3.geo_to_cells(territory_geom, cfg.h3_resolution))
+
+    rows = []
+    for cell in cells:
+        lat, lon = h3.cell_to_latlng(cell)
+        # h3 renvoie (lat, lon), alors que Shapely/GeoJSON attend (lon, lat)
+        boundary = [(lng, lt) for lt, lng in h3.cell_to_boundary(cell)]
+        rows.append(
+            {"cell_id": cell, "lat": lat, "lon": lon, "geometry": Polygon(boundary)}
+        )
+
+    return gpd.GeoDataFrame(rows, crs="EPSG:4326")
+
+
+# =============================================================================
+# 2. CRITÈRE 1 : ENSOLEILLEMENT VIA PVGIS (Commission européenne)
+# =============================================================================
+def fetch_pvgis_yield(lat: float, lon: float, cache: dict[str, float]) -> float:
+    """
+    Interroge l'API publique PVGIS v5.3 pour obtenir le productible annuel (kWh/kWc/an).
+    - peakpower=1 et loss=14 : standard industrie (14 % de pertes câbles/onduleur/température)
+    - optimalangles=1        : inclinaison optimale pour comparer les zones à armes égales
+
+    Astuce perf : l'ensoleillement varie peu sur 10 km. Arrondir lat/lon à 0,1° (~11 km)
+    comme clé de cache divise par ~4 à 5 le nombre d'appels API sans perte de précision utile.
+    """
+    cache_key = f"{lat:.1f},{lon:.1f}"
+    if cache_key in cache:
+        return cache[cache_key]
+
+    url = "https://re.jrc.ec.europa.eu/api/v5_3/PVcalc"
+    params = {
+        "lat": round(lat, 3),
+        "lon": round(lon, 3),
+        "peakpower": 1,
+        "loss": 14,
+        "optimalangles": 1,
+        "outputformat": "json",
+    }
+    r = requests.get(url, params=params, timeout=30)
+    r.raise_for_status()
+    e_y = float(r.json()["outputs"]["totals"]["fixed"]["E_y"])
+
+    cache[cache_key] = e_y
+    time.sleep(0.15)  # Courtoisie envers l'API publique PVGIS (limite ~30 req/s)
+    return e_y
+
+
+def add_solar_yield(cells_gdf: gpd.GeoDataFrame) -> gpd.GeoDataFrame:
+    """Ajoute la colonne 'kwh_kwc_an' à chaque maille avec mise en cache persistante."""
+    cache_file = CACHE_DIR / "pvgis_cache.json"
+    cache = json.loads(cache_file.read_text(encoding="utf-8")) if cache_file.exists() else {}
+
+    yields = []
+    for row in cells_gdf.itertuples():
+        yields.append(fetch_pvgis_yield(row.lat, row.lon, cache))
+
+    cache_file.write_text(json.dumps(cache, indent=2), encoding="utf-8")
+    cells_gdf["kwh_kwc_an"] = yields
+    return cells_gdf
+
+
+# =============================================================================
+# 3. CRITÈRE 2 : DENSITÉ DE ZONES D'ACTIVITÉ (OpenStreetMap / Overpass)
+# =============================================================================
+def fetch_osm_activity_zones(cfg: TerritoryConfig, bounds: tuple[float, float, float, float]) -> gpd.GeoDataFrame:
+    """
+    Récupère les zones industrielles, commerciales et agricoles d'OpenStreetMap
+    dans la bounding box du territoire. Fonctionne partout dans le monde.
+    Mise en cache locale en GeoJSON pour éviter de relancer Overpass à chaque test.
+    """
+    cache_file = CACHE_DIR / f"osm_activity_{cfg.name}.geojson"
+    if cache_file.exists():
+        return gpd.read_file(cache_file)
+
+    min_lon, min_lat, max_lon, max_lat = bounds
+    # Overpass attend l'ordre (south, west, north, east)
+    bbox_str = f"{min_lat},{min_lon},{max_lat},{max_lon}"
+    query = f"""
+    [out:json][timeout:120];
+    (
+      way["landuse"~"^(industrial|commercial|retail|farmyard)$"]({bbox_str});
+    );
+    out geom;
+    """
+    # Note : on cible 'farmyard' (corps de ferme / hangars) plutôt que 'farmland' (champs nus)
+    # pour mesurer les zones bâties agricoles pertinentes pour le solaire en toiture.
+
+    r = requests.post(
+        "https://overpass-api.de/api/interpreter",
+        data={"data": query},
+        timeout=150,
+    )
+    r.raise_for_status()
+    elements = r.json().get("elements", [])
+
+    polys = []
+    for el in elements:
+        geom = el.get("geometry", [])
+        # Un polygone fermé valide contient au moins 4 points (premier == dernier)
+        if len(geom) >= 4 and geom[0] == geom[-1]:
+            poly = Polygon([(p["lon"], p["lat"]) for p in geom])
+            if poly.is_valid and not poly.is_empty:
+                polys.append({"landuse": el.get("tags", {}).get("landuse"), "geometry": poly})
+
+    zones_gdf = gpd.GeoDataFrame(polys, crs="EPSG:4326") if polys else gpd.GeoDataFrame(
+        columns=["landuse", "geometry"], crs="EPSG:4326"
+    )
+    zones_gdf.to_file(cache_file, driver="GeoJSON")
+    return zones_gdf
+
+
+def add_activity_density(cfg: TerritoryConfig, cells_gdf: gpd.GeoDataFrame) -> gpd.GeoDataFrame:
+    """
+    Calcule pour chaque maille :
+      - surface_activite_m2 : surface cumulée des zones industrielles/commerciales/agricoles
+      - densite_activite_pct : part (%) de la maille occupée par ces zones
+    Utilise estimate_utm_crs() pour calculer des m² exacts quel que soit le pays/territoire.
+    """
+    zones_gdf = fetch_osm_activity_zones(cfg, tuple(cells_gdf.total_bounds))
+
+    # Projection métrique automatique (ex. UTM 32N en Moselle) pour des calculs d'aires justes
+    metric_crs = cells_gdf.estimate_utm_crs()
+    cells_m = cells_gdf[["cell_id", "geometry"]].to_crs(metric_crs)
+    cells_m["cell_area_m2"] = cells_m.geometry.area
+
+    if zones_gdf.empty:
+        cells_gdf["surface_activite_m2"] = 0.0
+        cells_gdf["densite_activite_pct"] = 0.0
+        return cells_gdf
+
+    zones_m = zones_gdf.to_crs(metric_crs)
+    # Intersection géométrique entre chaque maille et les polygones d'activité
+    inter = gpd.overlay(cells_m, zones_m[["geometry"]], how="intersection")
+    inter["act_area_m2"] = inter.geometry.area
+    by_cell = inter.groupby("cell_id")["act_area_m2"].sum()
+
+    cells_gdf["surface_activite_m2"] = cells_gdf["cell_id"].map(by_cell).fillna(0.0).round(0)
+    cell_areas = cells_m.set_index("cell_id")["cell_area_m2"]
+    cells_gdf["densite_activite_pct"] = (
+        (cells_gdf["surface_activite_m2"] / cells_gdf["cell_id"].map(cell_areas)) * 100
+    ).clip(upper=100).round(2)
+    return cells_gdf
+
+
+# =============================================================================
+# 4. CRITÈRE 3 : CAPACITÉ DU RÉSEAU ÉLECTRIQUE (Caparéseau / adaptateur)
+# =============================================================================
+def add_grid_capacity(cfg: TerritoryConfig, cells_gdf: gpd.GeoDataFrame) -> gpd.GeoDataFrame:
+    """
+    Rattache chaque maille au poste source le plus proche et récupère sa capacité
+    d'accueil disponible (en MW).
+
+    Pourquoi un fichier local branchable ?
+    Caparéseau (www.capareseau.fr) publie ses données S3REnR par région (JSON/CSV)
+    et chaque pays européen a son propre gestionnaire de réseau. Passer un fichier
+    CSV ou JSON standardisé (colonnes attendues : lon/X, lat/Y, capacite_mw) rend
+    cette brique immédiatement adaptable à d'autres territoires.
+
+    Si grid_file=None, le script tourne sans erreur et repondère les 2 autres critères.
+    """
+    if not cfg.grid_file or not Path(cfg.grid_file).exists():
+        cells_gdf["capacite_reseau_mw"] = None
+        cells_gdf["poste_source_km"] = None
+        return cells_gdf
+
+    path = Path(cfg.grid_file)
+    df = pd.read_json(path) if path.suffix.lower() == ".json" else pd.read_csv(path)
+
+    # Tolère les noms de colonnes courants (ex. X/Y de Caparéseau ou lon/lat génériques)
+    lon_col = next(c for c in ["lon", "X", "longitude"] if c in df.columns)
+    lat_col = next(c for c in ["lat", "Y", "latitude"] if c in df.columns)
+    cap_col = next(c for c in ["capacite_mw", "capa_restante_mw", "available_mw"] if c in df.columns)
+
+    subs = gpd.GeoDataFrame(
+        df[[cap_col]].rename(columns={cap_col: "capacite_reseau_mw"}),
+        geometry=gpd.points_from_xy(df[lon_col], df[lat_col]),
+        crs="EPSG:4326",
+    ).dropna(subset=["capacite_reseau_mw"])
+
+    metric_crs = cells_gdf.estimate_utm_crs()
+    centroids_m = cells_gdf[["cell_id", "geometry"]].to_crs(metric_crs)
+    centroids_m["geometry"] = centroids_m.geometry.centroid
+
+    nearest = gpd.sjoin_nearest(
+        centroids_m,
+        subs.to_crs(metric_crs),
+        how="left",
+        distance_col="dist_m",
+    ).drop_duplicates(subset=["cell_id"])
+
+    cells_gdf["capacite_reseau_mw"] = cells_gdf["cell_id"].map(
+        nearest.set_index("cell_id")["capacite_reseau_mw"]
+    )
+    cells_gdf["poste_source_km"] = (
+        cells_gdf["cell_id"].map(nearest.set_index("cell_id")["dist_m"]) / 1000
+    ).round(1)
+    return cells_gdf
+
+
+# =============================================================================
+# 5. SCORING COMPOSITE & EXPORTS (CSV, GeoJSON, Carte HTML)
+# =============================================================================
+def minmax(series: pd.Series) -> pd.Series:
+    """Ramène n'importe quel indicateur sur une échelle [0, 1] pour les combiner."""
+    s = pd.to_numeric(series, errors="coerce")
+    s_min, s_max = s.min(), s.max()
+    if pd.isna(s_min) or s_max == s_min:
+        return pd.Series(0.5, index=series.index)
+    return ((s - s_min) / (s_max - s_min)).fillna(0.0)
+
+
+def compute_scores(cells_gdf: gpd.GeoDataFrame) -> gpd.GeoDataFrame:
+    """Calcule un score sur 100 et trie les mailles de la plus prometteuse à la moins bonne."""
+    has_grid = cells_gdf["capacite_reseau_mw"].notna().any()
+
+    n_act = minmax(cells_gdf["densite_activite_pct"])
+    n_sol = minmax(cells_gdf["kwh_kwc_an"])
+
+    if has_grid:
+        # On plafonne à 20 MW : au-delà, le poste est largement disponible pour du B2B
+        n_grid = minmax(cells_gdf["capacite_reseau_mw"].clip(upper=20))
+        score = (
+            WEIGHTS["activite"] * n_act
+            + WEIGHTS["solaire"] * n_sol
+            + WEIGHTS["reseau"] * n_grid
+        )
+    else:
+        # Repondération automatique sur les 2 critères disponibles
+        total = WEIGHTS["activite"] + WEIGHTS["solaire"]
+        score = (WEIGHTS["activite"] / total) * n_act + (WEIGHTS["solaire"] / total) * n_sol
+
+    cells_gdf["score_macro"] = (score * 100).round(1)
+    return cells_gdf.sort_values("score_macro", ascending=False).reset_index(drop=True)
+
+
+def export_results(cfg: TerritoryConfig, cells_gdf: gpd.GeoDataFrame) -> None:
+    """Exporte le tableau CSV, le GeoJSON et une carte interactive Folium."""
+    csv_path = OUTPUT_DIR / f"{cfg.name}_mailles.csv"
+    geojson_path = OUTPUT_DIR / f"{cfg.name}_mailles.geojson"
+    map_path = OUTPUT_DIR / f"{cfg.name}_carte.html"
+
+    cells_gdf.drop(columns=["geometry"]).to_csv(csv_path, index=False)
+    cells_gdf.to_file(geojson_path, driver="GeoJSON")
+
+    # Carte de chaleur interactive centrée automatiquement sur le territoire
+    center = [cells_gdf["lat"].mean(), cells_gdf["lon"].mean()]
+    m = folium.Map(location=center, zoom_start=10, tiles="CartoDB positron")
+
+    def style_fn(feature):
+        sc = feature["properties"].get("score_macro", 0)
+        color = "#1a9850" if sc >= 65 else "#fee08b" if sc >= 40 else "#d73027"
+        return {"fillColor": color, "color": "#555", "weight": 0.6, "fillOpacity": 0.55}
+
+    folium.GeoJson(
+        cells_gdf,
+        style_function=style_fn,
+        tooltip=folium.GeoJsonTooltip(
+            fields=["cell_id", "score_macro", "densite_activite_pct", "kwh_kwc_an", "capacite_reseau_mw"],
+            aliases=["Maille", "Score /100", "Zones d'activité (%)", "Solaire (kWh/kWc/an)", "Réseau (MW)"],
+        ),
+    ).add_to(m)
+    m.save(map_path)
+
+    print(f"Exports prêts :\n - {csv_path}\n - {geojson_path}\n - {map_path}")
+
+
+# =============================================================================
+# 6. POINT D'ENTRÉE (exemples de territoires interchangeables)
+# =============================================================================
+def run_pipeline(cfg: TerritoryConfig) -> gpd.GeoDataFrame:
+    print(f"[1/4] Découpage du territoire '{cfg.name}' ({cfg.mode})...")
+    cells = build_grid(cfg)
+    print(f"      -> {len(cells)} mailles générées.")
+
+    print("[2/4] Ensoleillement PVGIS...")
+    cells = add_solar_yield(cells)
+
+    print("[3/4] Densité de zones d'activité (OpenStreetMap)...")
+    cells = add_activity_density(cfg, cells)
+
+    print("[4/4] Capacité réseau & scoring...")
+    cells = add_grid_capacity(cfg, cells)
+    cells = compute_scores(cells)
+
+    export_results(cfg, cells)
+    return cells
+
+
+if __name__ == "__main__":
+    # Exemple 1 : test rapide autour de Thionville / Metz (bbox ~30 km x 30 km)
+    config = TerritoryConfig(
+        name="thionville_metz",
+        mode="h3",
+        h3_resolution=7,
+        bbox=(6.05, 49.05, 6.35, 49.40),
+        grid_file=None,  # Remplace par "data/capareseau_grand_est.csv" une fois téléchargé
+    )
+
+    # Exemple 2 (décommente pour toute la Moselle) :
+    # config = TerritoryConfig(name="moselle_57", mode="h3", h3_resolution=7, fr_department="57")
+
+    # Exemple 3 (un autre territoire / pays via GeoJSON) :
+    # config = TerritoryConfig(name="luxembourg", mode="h3", h3_resolution=7, geojson_path="data/luxembourg.geojson")
+
+    result = run_pipeline(config)
+    print(result[["cell_id", "score_macro", "densite_activite_pct", "kwh_kwc_an"]].head(10))
