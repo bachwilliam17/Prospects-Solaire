@@ -26,7 +26,7 @@ CACHE_DIR.mkdir(exist_ok=True)
 OUTPUT_DIR.mkdir(exist_ok=True)
 
 
-# Pondérations du score composite (doivent sommer à 1.0 ; ajustées auto si le réseau est absent)
+# Pondérations du score composite (doivent sommer à 1.0)
 weights = {
 	"activite": 0.45, # Priorité n°1 : sans grandes toitures/parkings, pas de prospects
 	"solaire": 0.35,  # Rentabilité intrinsèque du kWc installé
@@ -63,14 +63,17 @@ def load_territory_geometry(cfg: TerritoryConfig):
 	Retourne le polygone du territoire en WGS84 (EPSG:4326, degrés lon/lat).
 	Tout le reste du pipeline travaille à partir de cette géométrie standard.
 	"""
+	# Priorité 1
 	if cfg.geojson_path:
 		gdf = gpd.read_file(cfg.geojson_path).to_crs(epsg=4326)
 		return gdf.union_all()
 
+	# Priorité 2
 	if cfg.bbox:
 		min_lon, min_lat, max_lon, max_lat = cfg.bbox
 		return box(min_lon, min_lat, max_lon, max_lat)
 
+	# Priorité 3
 	if cfg.fr_department:
 		# API officielle et gratuite de l'État français (contours administratifs)
 		url = (
@@ -91,6 +94,7 @@ def build_grid(cfg: TerritoryConfig) -> gpd.GeoDataFrame:
       - mode="commune" : découpage par commune française (pratique pour cibler les mairies/PLU)
     Retourne un GeoDataFrame en EPSG:4326 avec colonnes : cell_id, lat, lon, geometry.
     """
+	# Mode Commune
 	if cfg.mode == "commune":
 		if not cfg.fr_department:
 			raise ValueError("Le mode commune nécessite une valeur pour fr_department.")
@@ -110,6 +114,21 @@ def build_grid(cfg: TerritoryConfig) -> gpd.GeoDataFrame:
 	# Mode H3 : h3.geo_to_cells attend un objet __geo_interface__ en lon/lat
 	territory_geom = load_territory_geometry(cfg)
 	cells = sorted(h3.geo_to_cells(territory_geom, cfg.h3_resolution))
+
+	# Traiter toutes les sections du territoire
+	rows = []
+	for cell in cells:
+		# Point central de la section
+		lt, ln = h3.cell_to_latlng(cell)
+		# Sommets de la section
+		boundary = [(lg, lt) for lt, lg in h3.cell_to_boundary(cell)]
+		# Description finale de la section
+		rows.append(
+			{"cell_id": cell, "lat": lt, "lon": ln, "geom": Polygon(boundary)}
+		)
+
+	return gpd.GeoDataFrame(rows, crs="EPSG:4326")
+
 	
 	
 	
